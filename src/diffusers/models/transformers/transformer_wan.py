@@ -30,15 +30,22 @@ from ..modeling_outputs import Transformer2DModelOutput
 from ..modeling_utils import ModelMixin
 from ..normalization import FP32LayerNorm
 
+from sageattention import sageattn
+from flash_attn.flash_attn_interface import flash_attn_varlen_func
+
+import nvtx
+
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
 
 class WanAttnProcessor2_0:
-    def __init__(self):
+    def __init__(self, attn_type: str = "torch"):
         if not hasattr(F, "scaled_dot_product_attention"):
             raise ImportError("WanAttnProcessor2_0 requires PyTorch 2.0. To use it, please upgrade PyTorch to 2.0.")
+        self.attn_type = attn_type
 
+    @nvtx.annotate(message="WanAttnProcessor2_0.__call__", color="red")
     def __call__(
         self,
         attn: Attention,
@@ -54,9 +61,11 @@ class WanAttnProcessor2_0:
         if encoder_hidden_states is None:
             encoder_hidden_states = hidden_states
 
+        qkv_rng = nvtx.start_range(message="qkv", color="red")
         query = attn.to_q(hidden_states)
         key = attn.to_k(encoder_hidden_states)
         value = attn.to_v(encoder_hidden_states)
+        nvtx.end_range(qkv_rng)
 
         if attn.norm_q is not None:
             query = attn.norm_q(query)
@@ -87,15 +96,24 @@ class WanAttnProcessor2_0:
             key_img = key_img.unflatten(2, (attn.heads, -1)).transpose(1, 2)
             value_img = value_img.unflatten(2, (attn.heads, -1)).transpose(1, 2)
 
-            hidden_states_img = F.scaled_dot_product_attention(
-                query, key_img, value_img, attn_mask=None, dropout_p=0.0, is_causal=False
-            )
+            with nvtx.annotate(message="attn_img", color="red"):
+                hidden_states_img = F.scaled_dot_product_attention(
+                    query, key_img, value_img, attn_mask=None, dropout_p=0.0, is_causal=False
+                )
             hidden_states_img = hidden_states_img.transpose(1, 2).flatten(2, 3)
             hidden_states_img = hidden_states_img.type_as(query)
 
-        hidden_states = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
-        )
+        with nvtx.annotate(message="attn", color="red"):
+            if self.attn_type == "torch":
+                hidden_states = F.scaled_dot_product_attention(
+                    query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
+                )
+            elif "sage" in self.attn_type:
+                hidden_states = sageattn(
+                    query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
+                )
+            else:
+                raise ValueError(f"Invalid attention type: {self.attn_type}")
         hidden_states = hidden_states.transpose(1, 2).flatten(2, 3)
         hidden_states = hidden_states.type_as(query)
 
@@ -142,6 +160,7 @@ class WanTimeTextImageEmbedding(nn.Module):
         self.image_embedder = None
         if image_embed_dim is not None:
             self.image_embedder = WanImageEmbedding(image_embed_dim, dim)
+        self.time_embedder_dtype = torch.bfloat16 # Force to bfloat16
 
     def forward(
         self,
@@ -151,7 +170,8 @@ class WanTimeTextImageEmbedding(nn.Module):
     ):
         timestep = self.timesteps_proj(timestep)
 
-        time_embedder_dtype = next(iter(self.time_embedder.parameters())).dtype
+        # time_embedder_dtype = next(iter(self.time_embedder.parameters())).dtype
+        time_embedder_dtype = self.time_embedder_dtype
         if timestep.dtype != time_embedder_dtype and time_embedder_dtype != torch.int8:
             timestep = timestep.to(time_embedder_dtype)
         temb = self.time_embedder(timestep).type_as(encoder_hidden_states)

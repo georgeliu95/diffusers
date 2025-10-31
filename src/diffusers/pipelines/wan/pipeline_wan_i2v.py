@@ -31,6 +31,8 @@ from ...video_processor import VideoProcessor
 from ..pipeline_utils import DiffusionPipeline
 from .pipeline_output import WanPipelineOutput
 
+import nvtx
+
 
 if is_torch_xla_available():
     import torch_xla.core.xla_model as xm
@@ -638,7 +640,7 @@ class WanImageToVideoPipeline(DiffusionPipeline, WanLoraLoaderMixin):
             height,
             width,
             num_frames,
-            torch.float32,
+            torch.float16, # Force to float16 for lower memory usage, Original: torch.float32,
             device,
             generator,
             latents,
@@ -648,11 +650,19 @@ class WanImageToVideoPipeline(DiffusionPipeline, WanLoraLoaderMixin):
         num_warmup_steps = len(timesteps) - num_inference_steps * self.scheduler.order
         self._num_timesteps = len(timesteps)
 
+        nvtx_monitor_window = (4, 9) # NVTX monitor window range
+        nvtx_monitor_rng = None
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             for i, t in enumerate(timesteps):
+                if i == nvtx_monitor_window[0]:
+                    nvtx_monitor_rng = nvtx.start_range("monitor_window", color="blue")
+                if i > nvtx_monitor_window[1] and nvtx_monitor_rng is not None:
+                    nvtx.end_range(nvtx_monitor_rng)
+                    nvtx_monitor_rng = None
                 if self.interrupt:
                     continue
 
+                nvtx_iteration_rng = nvtx.start_range(f"iteration_{i}", color="green")
                 self._current_timestep = t
                 latent_model_input = torch.cat([latents, condition], dim=1).to(transformer_dtype)
                 timestep = t.expand(latents.shape[0])
@@ -697,6 +707,9 @@ class WanImageToVideoPipeline(DiffusionPipeline, WanLoraLoaderMixin):
                 if XLA_AVAILABLE:
                     xm.mark_step()
 
+                nvtx.end_range(nvtx_iteration_rng)
+        if nvtx_monitor_rng is not None:
+            nvtx.end_range(nvtx_monitor_rng)
         self._current_timestep = None
 
         if not output_type == "latent":
